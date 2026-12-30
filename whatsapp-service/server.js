@@ -5,15 +5,13 @@ const qrcode = require('qrcode');
 const pino = require('pino');
 const fs = require('fs');
 const path = require('path');
-const {
-  default: makeWASocket,
-  DisconnectReason,
-  useMultiFileAuthState,
-  fetchLatestBaileysVersion,
-  makeInMemoryStore,
-  Browsers,
-  proto
-} = require('@whiskeysockets/baileys');
+let baileysPromise = null;
+function loadBaileys() {
+  if (!baileysPromise) {
+    baileysPromise = import('@whiskeysockets/baileys');
+  }
+  return baileysPromise;
+}
 
 const app = express();
 const PORT = process.env.WHATSAPP_PORT || 3001;
@@ -60,15 +58,22 @@ async function startWhatsApp() {
       fs.mkdirSync(AUTH_FOLDER, { recursive: true });
     }
 
+    const {
+      default: makeWASocket,
+      DisconnectReason,
+      useMultiFileAuthState,
+      fetchLatestBaileysVersion,
+      Browsers
+    } = await loadBaileys();
+
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
-    const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307] }));
+    const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1027934701] }));
 
     connectionState = 'CONNECTING';
 
     sock = makeWASocket({
       version,
       logger,
-      printQRInTerminal: false,
       auth: state,
       browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
@@ -177,6 +182,30 @@ function formatJID(phone) {
   return `${cleaned}@s.whatsapp.net`;
 }
 
+async function resolveTargetJid(phone) {
+  const baseJid = formatJID(phone);
+  if (!baseJid) {
+    return { error: `Invalid phone number format: ${phone}`, statusCode: 400 };
+  }
+  const cleanedTarget = baseJid.split('@')[0];
+  let targetJid = baseJid;
+  try {
+    const [waCheck] = await sock.onWhatsApp(cleanedTarget);
+    if (waCheck && waCheck.exists === false) {
+      return {
+        error: `Phone number ${cleanedTarget} is not registered on WhatsApp.`,
+        statusCode: 400
+      };
+    }
+    if (waCheck?.jid) {
+      targetJid = waCheck.jid;
+    }
+  } catch (lookupErr) {
+    console.warn(`[WhatsApp Gateway] onWhatsApp lookup skipped for ${cleanedTarget}:`, lookupErr?.message);
+  }
+  return { jid: targetJid, baseJid };
+}
+
 // ----------------- API ROUTES ----------------- //
 
 // 1. Status & QR
@@ -218,24 +247,25 @@ app.post('/send-message', async (req, res) => {
     });
   }
 
-  const jid = formatJID(phone);
-  if (!jid) {
-    return res.status(400).json({ success: false, error: `Invalid phone number format: ${phone}` });
+  const resolved = await resolveTargetJid(phone);
+  if (resolved.error) {
+    return res.status(resolved.statusCode || 400).json({ success: false, error: resolved.error });
   }
+  const targetJid = resolved.jid;
 
   try {
     let result;
 
     if (mediaUrl) {
       if (mediaType === 'image') {
-        result = await sock.sendMessage(jid, { image: { url: mediaUrl }, caption: message });
+        result = await sock.sendMessage(targetJid, { image: { url: mediaUrl }, caption: message });
       } else if (mediaType === 'document') {
-        result = await sock.sendMessage(jid, { document: { url: mediaUrl }, caption: message, fileName: 'document.pdf' });
+        result = await sock.sendMessage(targetJid, { document: { url: mediaUrl }, caption: message, fileName: 'document.pdf' });
       } else {
-        result = await sock.sendMessage(jid, { text: message });
+        result = await sock.sendMessage(targetJid, { text: message });
       }
     } else {
-      result = await sock.sendMessage(jid, { text: message });
+      result = await sock.sendMessage(targetJid, { text: message });
     }
 
     const messageId = result?.key?.id || `MSG_${Date.now()}`;
@@ -243,7 +273,7 @@ app.post('/send-message', async (req, res) => {
       success: true,
       messageId,
       to: phone,
-      jid,
+      jid: resolved.baseJid,
       status: 'SENT',
       timestamp: new Date().toISOString()
     });
@@ -396,8 +426,11 @@ app.post('/send-otp', async (req, res) => {
   }
 
   try {
-    const jid = `${cleaned}@s.whatsapp.net`;
-    const sent = await sock.sendMessage(jid, { text: message });
+    const resolved = await resolveTargetJid(cleaned);
+    if (resolved.error) {
+      return res.status(resolved.statusCode || 400).json({ success: false, error: resolved.error });
+    }
+    const sent = await sock.sendMessage(resolved.jid, { text: message });
     return res.json({ success: true, phone: cleaned, messageId: sent?.key?.id, expiresAt });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
