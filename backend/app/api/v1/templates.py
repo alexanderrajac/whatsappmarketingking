@@ -1,8 +1,10 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from typing import List, Optional, Dict, Any
+from typing import Optional, Dict, Any
 from pydantic import BaseModel
 from app.core.database import get_db
+from app.core.security import get_current_user
+from app.models.user import User
 from app.models.template import Template
 from app.services.template_service import template_service
 
@@ -27,8 +29,11 @@ class PreviewRequest(BaseModel):
     sample_contact: Optional[Dict[str, Any]] = None
 
 @router.get("")
-def list_templates(db: Session = Depends(get_db)):
-    templates = db.query(Template).order_by(Template.id.desc()).all()
+def list_templates(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    templates = db.query(Template).filter(Template.user_id == current_user.id).order_by(Template.id.desc()).all()
     return [
         {
             "id": t.id,
@@ -45,13 +50,21 @@ def list_templates(db: Session = Depends(get_db)):
     ]
 
 @router.post("")
-def create_template(tmpl: TemplateCreate, db: Session = Depends(get_db)):
-    existing = db.query(Template).filter(Template.name == tmpl.name).first()
+def create_template(
+    tmpl: TemplateCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    existing = db.query(Template).filter(
+        Template.user_id == current_user.id,
+        Template.name == tmpl.name
+    ).first()
     if existing:
         raise HTTPException(status_code=400, detail="Template with this name already exists")
 
     vars_found = template_service.extract_variables(tmpl.body_text)
     new_t = Template(
+        user_id=current_user.id,
         name=tmpl.name,
         category=tmpl.category or "MARKETING",
         body_text=tmpl.body_text,
@@ -65,8 +78,16 @@ def create_template(tmpl: TemplateCreate, db: Session = Depends(get_db)):
     return new_t
 
 @router.put("/{template_id}")
-def update_template(template_id: int, updates: TemplateUpdate, db: Session = Depends(get_db)):
-    t = db.query(Template).filter(Template.id == template_id).first()
+def update_template(
+    template_id: int,
+    updates: TemplateUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    t = db.query(Template).filter(
+        Template.id == template_id,
+        Template.user_id == current_user.id
+    ).first()
     if not t:
         raise HTTPException(status_code=404, detail="Template not found")
 
@@ -87,8 +108,15 @@ def update_template(template_id: int, updates: TemplateUpdate, db: Session = Dep
     return t
 
 @router.delete("/{template_id}")
-def delete_template(template_id: int, db: Session = Depends(get_db)):
-    t = db.query(Template).filter(Template.id == template_id).first()
+def delete_template(
+    template_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    t = db.query(Template).filter(
+        Template.id == template_id,
+        Template.user_id == current_user.id
+    ).first()
     if not t:
         raise HTTPException(status_code=404, detail="Template not found")
     db.delete(t)
@@ -96,8 +124,10 @@ def delete_template(template_id: int, db: Session = Depends(get_db)):
     return {"success": True, "message": "Template deleted"}
 
 @router.post("/preview")
-def preview_template(req: PreviewRequest):
-    """Render a dynamic preview of how the message looks for a sample contact."""
+def preview_template(
+    req: PreviewRequest,
+    current_user: User = Depends(get_current_user)
+):
     sample = req.sample_contact or {
         "name": "Rajesh Kumar",
         "phone_number": "919876543210",

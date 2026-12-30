@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, JSON, ForeignKey
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
 from datetime import datetime
 from app.core.database import Base
 
@@ -6,6 +6,7 @@ class MessageLog(Base):
     __tablename__ = "message_logs"
 
     id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     campaign_id = Column(Integer, ForeignKey("campaigns.id"), nullable=True, index=True)
     contact_id = Column(Integer, ForeignKey("contacts.id"), nullable=True, index=True)
     phone_number = Column(String, index=True, nullable=False)

@@ -16,6 +16,9 @@ backend/venv/
 venv/
 ENV/
 *.db
+*.db-wal
+*.db-shm
+*.db*.bak
 *.sqlite3
 
 # WhatsApp Auth Session tokens (private credentials)

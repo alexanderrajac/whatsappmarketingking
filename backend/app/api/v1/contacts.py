@@ -1,8 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel
 from app.core.database import get_db
+from app.core.security import get_current_user
+from app.models.user import User
 from app.models.contact import Contact, ContactTag
 from app.services.csv_service import csv_service
 
@@ -42,13 +44,14 @@ def list_contacts(
     opt_in: Optional[str] = None,
     skip: int = 0,
     limit: int = 100,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    query = db.query(Contact)
+    query = db.query(Contact).filter(Contact.user_id == current_user.id)
     if search:
         search_pattern = f"%{search}%"
         query = query.filter(
-            (Contact.name.ilike(search_pattern)) | 
+            (Contact.name.ilike(search_pattern)) |
             (Contact.phone_number.ilike(search_pattern)) |
             (Contact.city.ilike(search_pattern))
         )
@@ -56,11 +59,10 @@ def list_contacts(
         query = query.filter(Contact.city.ilike(f"%{city}%"))
     if opt_in:
         query = query.filter(Contact.opt_in_status == opt_in)
-    
+
     total = query.count()
     contacts = query.order_by(Contact.id.desc()).offset(skip).limit(limit).all()
 
-    # Filter by tag in python if requested (JSON list)
     if tag:
         contacts = [c for c in contacts if tag in (c.tags or [])]
 
@@ -83,16 +85,24 @@ def list_contacts(
     }
 
 @router.post("")
-def create_contact(contact: ContactCreate, db: Session = Depends(get_db)):
+def create_contact(
+    contact: ContactCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
     cleaned_phone = csv_service.normalize_phone(contact.phone_number)
     if not cleaned_phone:
         raise HTTPException(status_code=400, detail="Invalid phone number format")
 
-    existing = db.query(Contact).filter(Contact.phone_number == cleaned_phone).first()
+    existing = db.query(Contact).filter(
+        Contact.user_id == current_user.id,
+        Contact.phone_number == cleaned_phone
+    ).first()
     if existing:
         raise HTTPException(status_code=400, detail=f"Contact with phone {cleaned_phone} already exists")
 
     new_contact = Contact(
+        user_id=current_user.id,
         name=contact.name,
         phone_number=cleaned_phone,
         city=contact.city,
@@ -107,8 +117,16 @@ def create_contact(contact: ContactCreate, db: Session = Depends(get_db)):
     return new_contact
 
 @router.put("/{contact_id}")
-def update_contact(contact_id: int, updates: ContactUpdate, db: Session = Depends(get_db)):
-    contact = db.query(Contact).filter(Contact.id == contact_id).first()
+def update_contact(
+    contact_id: int,
+    updates: ContactUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    contact = db.query(Contact).filter(
+        Contact.id == contact_id,
+        Contact.user_id == current_user.id
+    ).first()
     if not contact:
         raise HTTPException(status_code=404, detail="Contact not found")
 
@@ -136,8 +154,15 @@ def update_contact(contact_id: int, updates: ContactUpdate, db: Session = Depend
     return contact
 
 @router.delete("/{contact_id}")
-def delete_contact(contact_id: int, db: Session = Depends(get_db)):
-    contact = db.query(Contact).filter(Contact.id == contact_id).first()
+def delete_contact(
+    contact_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    contact = db.query(Contact).filter(
+        Contact.id == contact_id,
+        Contact.user_id == current_user.id
+    ).first()
     if not contact:
         raise HTTPException(status_code=404, detail="Contact not found")
     db.delete(contact)
@@ -145,11 +170,10 @@ def delete_contact(contact_id: int, db: Session = Depends(get_db)):
     return {"success": True, "message": "Contact deleted"}
 
 @router.post("/upload-csv")
-async def upload_csv(file: UploadFile = File(...)):
-    """
-    Upload CSV or Excel file, auto-detect columns, and return mapped records for preview.
-    Does not save to DB until user confirms import or launches campaign.
-    """
+async def upload_csv(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user)
+):
     content = await file.read()
     try:
         records, columns, mapping = csv_service.parse_file(content, file.filename)
@@ -159,15 +183,18 @@ async def upload_csv(file: UploadFile = File(...)):
             "total_rows": len(records),
             "columns": columns,
             "mapping": mapping,
-            "sample_contacts": records[:50],  # preview first 50
+            "sample_contacts": records[:50],
             "all_contacts": records
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @router.post("/import-bulk")
-def import_bulk_contacts(req: ImportBulkRequest, db: Session = Depends(get_db)):
-    """Save imported CSV contacts into database with deduplication."""
+def import_bulk_contacts(
+    req: ImportBulkRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
     inserted = 0
     updated = 0
 
@@ -175,10 +202,13 @@ def import_bulk_contacts(req: ImportBulkRequest, db: Session = Depends(get_db)):
         phone = item.get("phone_number")
         if not phone:
             continue
-        
-        existing = db.query(Contact).filter(Contact.phone_number == phone).first()
+
+        existing = db.query(Contact).filter(
+            Contact.user_id == current_user.id,
+            Contact.phone_number == phone
+        ).first()
         merged_tags = list(set((existing.tags if existing and existing.tags else []) + (item.get("tags") or []) + req.tags))
-        
+
         if existing:
             if item.get("name"):
                 existing.name = item.get("name")
@@ -191,6 +221,7 @@ def import_bulk_contacts(req: ImportBulkRequest, db: Session = Depends(get_db)):
             updated += 1
         else:
             new_c = Contact(
+                user_id=current_user.id,
                 name=item.get("name", ""),
                 phone_number=phone,
                 city=item.get("city", ""),
@@ -211,16 +242,25 @@ def import_bulk_contacts(req: ImportBulkRequest, db: Session = Depends(get_db)):
     }
 
 @router.get("/tags")
-def get_tags(db: Session = Depends(get_db)):
-    tags = db.query(ContactTag).all()
-    return tags
+def get_tags(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    return db.query(ContactTag).filter(ContactTag.user_id == current_user.id).all()
 
 @router.post("/tags")
-def create_tag(tag: TagCreate, db: Session = Depends(get_db)):
-    existing = db.query(ContactTag).filter(ContactTag.name == tag.name).first()
+def create_tag(
+    tag: TagCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    existing = db.query(ContactTag).filter(
+        ContactTag.user_id == current_user.id,
+        ContactTag.name == tag.name
+    ).first()
     if existing:
         return existing
-    new_tag = ContactTag(name=tag.name, color=tag.color or "#10b981")
+    new_tag = ContactTag(user_id=current_user.id, name=tag.name, color=tag.color or "#10b981")
     db.add(new_tag)
     db.commit()
     db.refresh(new_tag)

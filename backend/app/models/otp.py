@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean
+from sqlalchemy import Column, Integer, String, Text, DateTime, Boolean, ForeignKey
 from datetime import datetime
 from app.core.database import Base
 
@@ -6,6 +6,7 @@ class OtpRecord(Base):
     __tablename__ = "otp_records"
 
     id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     phone_number = Column(String, index=True, nullable=False)
     otp_code_hash = Column(String, nullable=False)
     otp_preview = Column(String, nullable=True)  # e.g., '58**' for audit
@@ -25,6 +26,7 @@ class ApiKey(Base):
     __tablename__ = "api_keys"
 
     id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     name = Column(String, nullable=False)  # e.g., "Unavukadai Food App"
     key = Column(String, unique=True, index=True, nullable=False)  # wa_live_...
     key_prefix = Column(String, nullable=False)

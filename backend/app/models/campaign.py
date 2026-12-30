@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, JSON, ForeignKey, Boolean
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from app.core.database import Base
@@ -7,6 +7,7 @@ class Campaign(Base):
     __tablename__ = "campaigns"
 
     id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     name = Column(String, index=True, nullable=False)
     template_id = Column(Integer, ForeignKey("templates.id"), nullable=True)
     status = Column(String, default="DRAFT", index=True)  # DRAFT, RUNNING, PAUSED, COMPLETED, CANCELLED, FAILED

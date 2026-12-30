@@ -1,62 +1,65 @@
+import logging
+import os
+import shutil
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-import logging
+from sqlalchemy import inspect
+
 from app.core.config import settings
-from app.core.database import Base, engine, SessionLocal
-from app.models import Contact, ContactTag, Template, Campaign, CampaignRecipient, MessageLog, AppSetting, OtpRecord, ApiKey
-from app.api.v1 import contacts, templates, campaigns, messages, analytics, settings as settings_api, whatsapp, otp
+from app.core.database import Base, engine
+from app.models import (
+    User,
+    Contact,
+    ContactTag,
+    Template,
+    Campaign,
+    CampaignRecipient,
+    MessageLog,
+    AppSetting,
+    OtpRecord,
+    ApiKey
+)
+from app.api.v1 import (
+    auth,
+    contacts,
+    templates,
+    campaigns,
+    messages,
+    analytics,
+    settings as settings_api,
+    whatsapp,
+    otp
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-# Initialize database schema
-Base.metadata.create_all(bind=engine)
+def ensure_multi_tenant_schema():
+    """
+    If an older single-tenant SQLite database exists (without `users` table or `contacts.user_id`),
+    safely back it up and recreate tables with proper per-user composite unique constraints.
+    """
+    inspector = inspect(engine)
+    existing_tables = inspector.get_table_names()
 
-def seed_initial_data():
-    db = SessionLocal()
-    try:
-        # Seed default tags
-        if db.query(ContactTag).count() == 0:
-            default_tags = [
-                ContactTag(name="VIP Customer", color="#10b981"),
-                ContactTag(name="Wholesale", color="#3b82f6"),
-                ContactTag(name="Retail", color="#f59e0b"),
-                ContactTag(name="Follow Up", color="#ec4899"),
-                ContactTag(name="New Lead", color="#8b5cf6")
-            ]
-            db.add_all(default_tags)
-            db.commit()
+    needs_rebuild = False
+    if "contacts" in existing_tables:
+        contact_cols = [c["name"] for c in inspector.get_columns("contacts")]
+        if "user_id" not in contact_cols:
+            needs_rebuild = True
 
-        # Seed default templates
-        if db.query(Template).count() == 0:
-            default_templates = [
-                Template(
-                    name="Exclusive Product Offer",
-                    category="MARKETING",
-                    body_text="Hello {{Name}}! 👋\n\nExclusive offer from CarpenterBullet! Get an additional {{Discount}} off on {{Product}} today.\n\n📍 Delivery available in {{City}}.\n\nReply 'YES' or visit our store to claim your deal! ✨",
-                    variables=["Name", "Discount", "Product", "City"]
-                ),
-                Template(
-                    name="Order Ready for Dispatch",
-                    category="UTILITY",
-                    body_text="Hi {{Name}},\n\nYour order for {{Product}} is packed and ready for dispatch to {{City}}! 📦\n\nOur team will contact you shortly before delivery.\n\nThank you for choosing CarpenterBullet! 🛠️",
-                    variables=["Name", "Product", "City"]
-                ),
-                Template(
-                    name="Festival Greeting & Voucher",
-                    category="MARKETING",
-                    body_text="Greetings {{Name}}! 🌟\n\nWishing you and your family a fantastic festive season. Here is a special {{Discount}} voucher on your next purchase of {{Product}}.\n\nValid across all {{City}} stores!",
-                    variables=["Name", "Discount", "Product", "City"]
-                )
-            ]
-            db.add_all(default_templates)
-            db.commit()
-    except Exception as e:
-        logger.error(f"Error seeding initial data: {e}")
-    finally:
-        db.close()
+    if needs_rebuild and "sqlite" in settings.DATABASE_URL:
+        db_path = settings.DATABASE_URL.replace("sqlite:///", "")
+        if os.path.exists(db_path):
+            backup_path = f"{db_path}.single_user.bak"
+            if not os.path.exists(backup_path):
+                shutil.copy2(db_path, backup_path)
+            logger.warning(f"Upgrading legacy single-user DB ({db_path}) -> multi-user schema (backup: {backup_path})")
+        Base.metadata.drop_all(bind=engine)
 
-seed_initial_data()
+    Base.metadata.create_all(bind=engine)
+
+ensure_multi_tenant_schema()
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -64,7 +67,6 @@ app = FastAPI(
     docs_url="/docs"
 )
 
-# CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.BACKEND_CORS_ORIGINS,
@@ -74,6 +76,7 @@ app.add_middleware(
 )
 
 # Mount API Routers
+app.include_router(auth.router, prefix=settings.API_V1_STR)
 app.include_router(whatsapp.router, prefix=settings.API_V1_STR)
 app.include_router(contacts.router, prefix=settings.API_V1_STR)
 app.include_router(templates.router, prefix=settings.API_V1_STR)
@@ -87,6 +90,7 @@ app.include_router(otp.router, prefix=settings.API_V1_STR)
 def root():
     return {
         "app": settings.PROJECT_NAME,
+        "mode": "multi-user",
         "status": "online",
         "docs": "/docs",
         "api_v1": settings.API_V1_STR

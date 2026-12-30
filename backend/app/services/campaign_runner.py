@@ -80,12 +80,13 @@ class CampaignRunner:
                 # Parse dynamic Spintax for unique wording per recipient
                 message_text = template_service.parse_spintax(recipient.personalized_text)
 
-                # Send via WhatsApp Gateway
+                # Send via the campaign owner's WhatsApp Gateway session
                 res = await whatsapp_client.send_message(
                     phone=recipient.phone_number,
                     message=message_text,
                     media_url=campaign.media_url,
-                    media_type=campaign.media_type
+                    media_type=campaign.media_type,
+                    session_id=f"user_{campaign.user_id}"
                 )
 
                 if res.get("success"):
@@ -96,6 +97,7 @@ class CampaignRunner:
                     
                     # Create MessageLog record
                     msg_log = MessageLog(
+                        user_id=campaign.user_id,
                         campaign_id=campaign.id,
                         contact_id=recipient.contact_id,
                         phone_number=recipient.phone_number,
@@ -115,6 +117,7 @@ class CampaignRunner:
 
                     # Log failed attempt
                     msg_log = MessageLog(
+                        user_id=campaign.user_id,
                         campaign_id=campaign.id,
                         contact_id=recipient.contact_id,
                         phone_number=recipient.phone_number,

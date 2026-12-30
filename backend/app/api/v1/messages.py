@@ -1,7 +1,9 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from typing import Optional
 from app.core.database import get_db
+from app.core.security import get_current_user
+from app.models.user import User
 from app.models.message import MessageLog
 
 router = APIRouter(prefix="/messages", tags=["Messages"])
@@ -13,9 +15,10 @@ def get_message_history(
     campaign_id: Optional[int] = None,
     skip: int = 0,
     limit: int = 100,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    query = db.query(MessageLog)
+    query = db.query(MessageLog).filter(MessageLog.user_id == current_user.id)
     if search:
         search_pattern = f"%{search}%"
         query = query.filter(

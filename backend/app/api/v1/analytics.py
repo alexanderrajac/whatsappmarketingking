@@ -1,8 +1,9 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
-from sqlalchemy import func
 from datetime import datetime, date
 from app.core.database import get_db
+from app.core.security import get_current_user
+from app.models.user import User
 from app.models.contact import Contact
 from app.models.campaign import Campaign
 from app.models.message import MessageLog
@@ -10,33 +11,35 @@ from app.models.message import MessageLog
 router = APIRouter(prefix="/analytics", tags=["Analytics"])
 
 @router.get("/dashboard")
-def get_dashboard_stats(db: Session = Depends(get_db)):
-    total_contacts = db.query(Contact).count()
-    total_campaigns = db.query(Campaign).count()
-    
-    total_sent = db.query(MessageLog).filter(MessageLog.status == "SENT").count()
-    total_failed = db.query(MessageLog).filter(MessageLog.status == "FAILED").count()
+def get_dashboard_stats(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    uid = current_user.id
+    total_contacts = db.query(Contact).filter(Contact.user_id == uid).count()
+    total_campaigns = db.query(Campaign).filter(Campaign.user_id == uid).count()
+
+    total_sent = db.query(MessageLog).filter(MessageLog.user_id == uid, MessageLog.status == "SENT").count()
+    total_failed = db.query(MessageLog).filter(MessageLog.user_id == uid, MessageLog.status == "FAILED").count()
     total_all_messages = total_sent + total_failed
 
-    # Today's sent
     today_start = datetime.combine(date.today(), datetime.min.time())
     today_sent = (
         db.query(MessageLog)
-        .filter(MessageLog.status == "SENT", MessageLog.created_at >= today_start)
+        .filter(MessageLog.user_id == uid, MessageLog.status == "SENT", MessageLog.created_at >= today_start)
         .count()
     )
 
-    # Active campaigns count
-    active_campaigns = db.query(Campaign).filter(Campaign.status.in_(["RUNNING", "DRAFT", "PAUSED"])).count()
+    active_campaigns = (
+        db.query(Campaign)
+        .filter(Campaign.user_id == uid, Campaign.status.in_(["RUNNING", "DRAFT", "PAUSED"]))
+        .count()
+    )
 
-    # Success rate
     success_rate = round((total_sent / total_all_messages * 100), 1) if total_all_messages > 0 else 100.0
 
-    # Recent 5 campaigns
-    recent_campaigns = db.query(Campaign).order_by(Campaign.id.desc()).limit(5).all()
-
-    # Recent 10 messages
-    recent_messages = db.query(MessageLog).order_by(MessageLog.id.desc()).limit(10).all()
+    recent_campaigns = db.query(Campaign).filter(Campaign.user_id == uid).order_by(Campaign.id.desc()).limit(5).all()
+    recent_messages = db.query(MessageLog).filter(MessageLog.user_id == uid).order_by(MessageLog.id.desc()).limit(10).all()
 
     return {
         "total_contacts": total_contacts,

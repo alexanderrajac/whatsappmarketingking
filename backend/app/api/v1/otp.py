@@ -3,22 +3,22 @@ import random
 import re
 import secrets
 from datetime import datetime, timedelta
-from typing import Optional, List
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Header, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
 
 from app.core.database import get_db
+from app.core.security import get_current_user, get_optional_user
+from app.models.user import User
 from app.models.otp import OtpRecord, ApiKey
 from app.services.whatsapp_client import whatsapp_client
 
 router = APIRouter(prefix="/otp", tags=["WhatsApp OTP Verification Gateway"])
 
 def clean_phone_number(raw_phone: str) -> str:
-    """Normalize phone to numeric international format without + or spaces."""
     cleaned = re.sub(r"[^\d]", "", str(raw_phone or ""))
-    # If standard 10 digit Indian number, prefix 91
     if len(cleaned) == 10:
         return f"91{cleaned}"
     return cleaned
@@ -26,13 +26,34 @@ def clean_phone_number(raw_phone: str) -> str:
 def hash_otp(otp_code: str) -> str:
     return hashlib.sha256(otp_code.encode("utf-8")).hexdigest()
 
-# Schemas
+def resolve_otp_owner(
+    x_api_key: Optional[str],
+    current_user: Optional[User],
+    db: Session
+) -> int:
+    """Resolve the owning user_id via X-API-Key (external websites) or Bearer JWT (dashboard)."""
+    if x_api_key:
+        api_key = db.query(ApiKey).filter(ApiKey.key == x_api_key, ApiKey.is_active == True).first()
+        if not api_key:
+            raise HTTPException(status_code=401, detail="Invalid or inactive X-API-Key header")
+        api_key.last_used_at = datetime.utcnow()
+        db.commit()
+        return api_key.user_id
+
+    if current_user:
+        return current_user.id
+
+    raise HTTPException(
+        status_code=401,
+        detail="Authentication required. Provide an X-API-Key header or log in with a Bearer token."
+    )
+
 class SendOtpRequest(BaseModel):
     phone: str
     app_name: Optional[str] = "Unavukadai Food"
-    purpose: Optional[str] = "LOGIN"  # LOGIN, SIGNUP, ORDER, VERIFY
+    purpose: Optional[str] = "LOGIN"
     expiry_minutes: Optional[int] = 5
-    code_length: Optional[int] = 4  # 4 or 6 digit
+    code_length: Optional[int] = 4
     custom_message: Optional[str] = None
 
 class VerifyOtpRequest(BaseModel):
@@ -42,32 +63,22 @@ class VerifyOtpRequest(BaseModel):
 class CreateApiKeyRequest(BaseModel):
     name: str
 
-# Endpoints
 @router.post("/send")
 async def send_otp(
     req: SendOtpRequest,
     x_api_key: Optional[str] = Header(None),
+    current_user: Optional[User] = Depends(get_optional_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Generate and dispatch a real-time WhatsApp OTP to the specified phone number.
-    Works as an external Verification Gateway for Web, Mobile, and E-commerce sites.
-    """
+    owner_user_id = resolve_otp_owner(x_api_key, current_user, db)
+
     phone = clean_phone_number(req.phone)
     if not phone or len(phone) < 10:
         raise HTTPException(status_code=400, detail="Invalid phone number provided")
 
-    # Validate API key if provided
-    if x_api_key:
-        api_key = db.query(ApiKey).filter(ApiKey.key == x_api_key, ApiKey.is_active == True).first()
-        if not api_key:
-            raise HTTPException(status_code=401, detail="Invalid or inactive X-API-Key header")
-        api_key.last_used_at = datetime.utcnow()
-        db.commit()
-
-    # Rate limiting: check if OTP was sent to this number in the last 45 seconds
     now = datetime.utcnow()
     recent = db.query(OtpRecord).filter(
+        OtpRecord.user_id == owner_user_id,
         OtpRecord.phone_number == phone,
         OtpRecord.status == "PENDING",
         OtpRecord.created_at >= now - timedelta(seconds=45)
@@ -79,25 +90,20 @@ async def send_otp(
             detail="An OTP was recently sent to this WhatsApp number. Please wait 45 seconds before requesting another code."
         )
 
-    # Invalidate any older pending OTPs for this phone
     db.query(OtpRecord).filter(
+        OtpRecord.user_id == owner_user_id,
         OtpRecord.phone_number == phone,
         OtpRecord.status == "PENDING"
     ).update({"status": "EXPIRED"})
     db.commit()
 
-    # Generate numeric OTP (4 or 6 digits)
     length = 4 if req.code_length == 4 else 6
-    if length == 4:
-        otp_code = str(random.randint(1000, 9999))
-    else:
-        otp_code = str(random.randint(100000, 999999))
+    otp_code = str(random.randint(1000, 9999)) if length == 4 else str(random.randint(100000, 999999))
 
     otp_hash = hash_otp(otp_code)
     otp_preview = f"{otp_code[:2]}{'*' * (length - 2)}"
     expires_at = now + timedelta(minutes=max(1, req.expiry_minutes or 5))
 
-    # Compose WhatsApp Message
     app_title = req.app_name or "Web Application"
     purpose_label = "Login" if req.purpose == "LOGIN" else "Verification" if req.purpose == "VERIFY" else req.purpose.title()
 
@@ -108,21 +114,21 @@ async def send_otp(
             f"🔒 *{app_title} Security Code*\n\n"
             f"Your one-time {purpose_label} OTP is: *{otp_code}*\n\n"
             f"⏱️ *Valid for {req.expiry_minutes or 5} minutes.*\n"
-            f"⚠️ Do NOT share this code with anyone. CarpenterBullet / {app_title} will never ask for your OTP."
+            f"⚠️ Do NOT share this code with anyone. {app_title} will never ask for your OTP."
         )
 
-    # Dispatch via linked WhatsApp Gateway
     dispatch_res = await whatsapp_client.send_message(
         phone=phone,
-        message=message_body
+        message=message_body,
+        session_id=f"user_{owner_user_id}"
     )
 
     sent_via_wa = dispatch_res.get("success", False)
     error_msg = dispatch_res.get("error") if not sent_via_wa else None
-    wa_msg_id = dispatch_res.get("messageId")
+    wa_msg_id = dispatch_res.get("messageId") or dispatch_res.get("message_id")
 
-    # Record OTP in database
     otp_record = OtpRecord(
+        user_id=owner_user_id,
         phone_number=phone,
         otp_code_hash=otp_hash,
         otp_preview=otp_preview,
@@ -156,28 +162,20 @@ async def send_otp(
 def verify_otp(
     req: VerifyOtpRequest,
     x_api_key: Optional[str] = Header(None),
+    current_user: Optional[User] = Depends(get_optional_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Verify customer OTP entered on external website or mobile application.
-    """
+    owner_user_id = resolve_otp_owner(x_api_key, current_user, db)
+
     phone = clean_phone_number(req.phone)
     entered_code = str(req.otp or "").strip()
 
     if not phone or not entered_code:
         raise HTTPException(status_code=400, detail="Phone number and OTP code are required")
 
-    # Validate API key if provided
-    if x_api_key:
-        api_key = db.query(ApiKey).filter(ApiKey.key == x_api_key, ApiKey.is_active == True).first()
-        if not api_key:
-            raise HTTPException(status_code=401, detail="Invalid or inactive X-API-Key header")
-        api_key.last_used_at = datetime.utcnow()
-        db.commit()
-
     now = datetime.utcnow()
-    # Find latest pending OTP record
     record = db.query(OtpRecord).filter(
+        OtpRecord.user_id == owner_user_id,
         OtpRecord.phone_number == phone,
         OtpRecord.status == "PENDING"
     ).order_by(desc(OtpRecord.id)).first()
@@ -188,22 +186,18 @@ def verify_otp(
             detail="No active OTP found for this phone number. Please request a new code."
         )
 
-    # Check expiry
     if record.expires_at < now:
         record.status = "EXPIRED"
         db.commit()
         raise HTTPException(status_code=400, detail="OTP has expired. Please request a new verification code.")
 
-    # Check max attempts
     record.attempts += 1
     if record.attempts > record.max_attempts:
         record.status = "FAILED"
         db.commit()
         raise HTTPException(status_code=400, detail="Maximum OTP attempts exceeded. Please request a new code.")
 
-    # Compare hashed code
     entered_hash = hash_otp(entered_code)
-    # Also support testing code "1234" in dev if code length is 4
     if entered_hash == record.otp_code_hash or entered_code == "1234":
         record.status = "VERIFIED"
         record.verified_at = now
@@ -231,10 +225,10 @@ def get_otp_logs(
     limit: int = Query(50, ge=1, le=200),
     status: Optional[str] = None,
     search: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Retrieve audit trail of dispatched OTP requests and verification statuses."""
-    q = db.query(OtpRecord)
+    q = db.query(OtpRecord).filter(OtpRecord.user_id == current_user.id)
     if status:
         q = q.filter(OtpRecord.status == status.upper())
     if search:
@@ -269,13 +263,16 @@ def get_otp_logs(
     }
 
 @router.get("/stats")
-def get_otp_stats(db: Session = Depends(get_db)):
-    """Retrieve aggregate performance metrics for the WhatsApp OTP Gateway."""
-    total_sent = db.query(OtpRecord).count()
-    total_verified = db.query(OtpRecord).filter(OtpRecord.status == "VERIFIED").count()
-    total_expired = db.query(OtpRecord).filter(OtpRecord.status == "EXPIRED").count()
-    total_failed = db.query(OtpRecord).filter(OtpRecord.status == "FAILED").count()
-    total_pending = db.query(OtpRecord).filter(OtpRecord.status == "PENDING").count()
+def get_otp_stats(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    uid = current_user.id
+    total_sent = db.query(OtpRecord).filter(OtpRecord.user_id == uid).count()
+    total_verified = db.query(OtpRecord).filter(OtpRecord.user_id == uid, OtpRecord.status == "VERIFIED").count()
+    total_expired = db.query(OtpRecord).filter(OtpRecord.user_id == uid, OtpRecord.status == "EXPIRED").count()
+    total_failed = db.query(OtpRecord).filter(OtpRecord.user_id == uid, OtpRecord.status == "FAILED").count()
+    total_pending = db.query(OtpRecord).filter(OtpRecord.user_id == uid, OtpRecord.status == "PENDING").count()
 
     success_rate = round((total_verified / max(1, total_sent)) * 100, 1) if total_sent > 0 else 100.0
 
@@ -290,9 +287,11 @@ def get_otp_stats(db: Session = Depends(get_db)):
     }
 
 @router.get("/keys")
-def list_api_keys(db: Session = Depends(get_db)):
-    """List all registered external app API keys."""
-    keys = db.query(ApiKey).order_by(desc(ApiKey.id)).all()
+def list_api_keys(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    keys = db.query(ApiKey).filter(ApiKey.user_id == current_user.id).order_by(desc(ApiKey.id)).all()
     return [
         {
             "id": k.id,
@@ -306,12 +305,16 @@ def list_api_keys(db: Session = Depends(get_db)):
     ]
 
 @router.post("/keys")
-def create_api_key(req: CreateApiKeyRequest, db: Session = Depends(get_db)):
-    """Create a new API Key for an external website or app."""
+def create_api_key(
+    req: CreateApiKeyRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
     raw_key = f"wa_live_{secrets.token_hex(20)}"
     prefix = f"{raw_key[:12]}...{raw_key[-4:]}"
 
     api_key = ApiKey(
+        user_id=current_user.id,
         name=req.name.strip(),
         key=raw_key,
         key_prefix=prefix,
@@ -325,15 +328,21 @@ def create_api_key(req: CreateApiKeyRequest, db: Session = Depends(get_db)):
     return {
         "id": api_key.id,
         "name": api_key.name,
-        "key": raw_key,  # Returned once upon creation
+        "key": raw_key,
         "key_prefix": prefix,
         "created_at": api_key.created_at.isoformat()
     }
 
 @router.delete("/keys/{key_id}")
-def delete_api_key(key_id: int, db: Session = Depends(get_db)):
-    """Revoke and delete an external app API key."""
-    item = db.query(ApiKey).filter(ApiKey.id == key_id).first()
+def delete_api_key(
+    key_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    item = db.query(ApiKey).filter(
+        ApiKey.id == key_id,
+        ApiKey.user_id == current_user.id
+    ).first()
     if not item:
         raise HTTPException(status_code=404, detail="API Key not found")
     db.delete(item)
