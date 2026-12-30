@@ -19,6 +19,13 @@ class Settings(BaseSettings):
     DEFAULT_MAX_DELAY_SECONDS: int = 6
     DEFAULT_COUNTRY_CODE: str = "91"  # Default to India if 10-digit phone
     
+    # Permanent Admin emails (comma-separated, configurable via ADMIN_EMAILS env var)
+    ADMIN_EMAILS: str = os.getenv("ADMIN_EMAILS", "rajacofficial369@gmail.com")
+
+    @property
+    def admin_email_set(self) -> set[str]:
+        return {e.strip().lower() for e in (self.ADMIN_EMAILS or "").split(",") if e.strip()}
+
     # CORS
     BACKEND_CORS_ORIGINS: list[str] = [
         "http://localhost:5173",

@@ -3,6 +3,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from typing import Optional
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import (
     hash_password,
@@ -52,9 +53,10 @@ def register(req: RegisterRequest, db: Session = Depends(get_db)):
     if existing:
         raise HTTPException(status_code=400, detail="An account with this email already exists. Please log in.")
 
-    # First registered account automatically becomes Admin
+    # First registered account OR any configured ADMIN_EMAILS automatically becomes Admin
     is_first_user = db.query(User).count() == 0
-    role = "ADMIN" if is_first_user else "USER"
+    is_configured_admin = email in settings.admin_email_set
+    role = "ADMIN" if (is_first_user or is_configured_admin) else "USER"
 
     user = User(
         name=name,
@@ -90,6 +92,12 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
         )
     if not user.is_active:
         raise HTTPException(status_code=403, detail="Your account has been disabled.")
+
+    # Ensure configured ADMIN_EMAILS always have ADMIN role
+    if email in settings.admin_email_set and user.role != "ADMIN":
+        user.role = "ADMIN"
+        db.commit()
+        db.refresh(user)
 
     token = create_access_token(user.id, user.email, user.role)
     return {

@@ -21,6 +21,7 @@ from app.models import (
 )
 from app.api.v1 import (
     auth,
+    admin,
     contacts,
     templates,
     campaigns,
@@ -77,6 +78,7 @@ app.add_middleware(
 
 # Mount API Routers
 app.include_router(auth.router, prefix=settings.API_V1_STR)
+app.include_router(admin.router, prefix=settings.API_V1_STR)
 app.include_router(whatsapp.router, prefix=settings.API_V1_STR)
 app.include_router(contacts.router, prefix=settings.API_V1_STR)
 app.include_router(templates.router, prefix=settings.API_V1_STR)

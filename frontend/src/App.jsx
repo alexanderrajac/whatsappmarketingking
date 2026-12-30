@@ -11,6 +11,7 @@ import Campaigns from './pages/Campaigns';
 import Messages from './pages/Messages';
 import Settings from './pages/Settings';
 import OTPVerification from './pages/OTPVerification';
+import AdminDashboard from './pages/AdminDashboard';
 import api, { getAuthToken, clearAuthToken } from './api/client';
 
 export default function App() {
@@ -70,6 +71,8 @@ export default function App() {
 
   const renderContent = () => {
     switch (activePage) {
+      case 'admin':
+        return <AdminDashboard currentUser={currentUser} />;
       case 'otp-gateway':
         return <OTPVerification />;
       case 'dashboard':
@@ -108,10 +111,19 @@ export default function App() {
           activePage={activePage}
           setActivePage={setActivePage}
           onOpenQRModal={() => setIsQRModalOpen(true)}
+          currentUser={currentUser}
         />
 
         {/* Mobile Navigation bar */}
         <div className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-slate-900 border-t border-slate-800 px-3 py-2 flex items-center justify-around text-[10px] font-semibold text-slate-400">
+          {currentUser?.role === 'ADMIN' && (
+            <button
+              onClick={() => setActivePage('admin')}
+              className={`flex flex-col items-center py-1 ${activePage === 'admin' ? 'text-amber-400' : 'text-amber-300/80'}`}
+            >
+              <span>👑 Admin</span>
+            </button>
+          )}
           <button
             onClick={() => setActivePage('quick-campaign')}
             className={`flex flex-col items-center py-1 ${activePage === 'quick-campaign' ? 'text-emerald-400' : ''}`}
